@@ -58,14 +58,13 @@ html, body {
 }
 
 @keyframes opero-pulse-ring {
-  0% { transform: scale(0.8); opacity: 0; }
-  40% { opacity: 0.5; }
-  100% { transform: scale(2.2); opacity: 0; }
+  0% { transform: scale(0.85); opacity: 0.4; }
+  100% { transform: scale(1.6); opacity: 0; }
 }
 
 @keyframes opero-glow-pulse {
   0%, 100% { opacity: 0.3; transform: scale(1); }
-  50% { opacity: 0.6; transform: scale(1.05); }
+  50% { opacity: 0.6; transform: scale(1.03); }
 }
 
 @keyframes opero-fade-up {
@@ -244,6 +243,12 @@ html, body {
 ::-webkit-scrollbar-track { background: transparent; }
 ::-webkit-scrollbar-thumb { background: rgba(255, 255, 255, 0.04); border-radius: 1px; }
 ::-webkit-scrollbar-thumb:hover { background: rgba(255, 255, 255, 0.08); }
+
+/* ─── Conversation Scrollbar ─── */
+
+.opero-conversation::-webkit-scrollbar { width: 1px; }
+.opero-conversation::-webkit-scrollbar-track { background: transparent; }
+.opero-conversation::-webkit-scrollbar-thumb { background: rgba(255, 255, 255, 0.06); border-radius: 1px; }
 
 /* ─── Selection ─── */
 

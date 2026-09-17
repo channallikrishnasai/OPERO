@@ -49,7 +49,7 @@ export const browserPressTool: ToolDefinition<BrowserPressInput, BrowserPressOut
   name: 'browser.press',
   description:
     'Press a keyboard key. Use standard key names: Enter, Tab, Escape, ArrowDown, ArrowUp, Backspace, Delete, Home, End, PageUp, PageDown, or single characters like "a".',
-  permission: ToolPermission.SUGGEST,
+  permission: ToolPermission.EXECUTE,
   inputSchema: {
     type: 'object',
     properties: {

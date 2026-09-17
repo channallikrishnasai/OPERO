@@ -2,6 +2,7 @@
   "name": "opero",
   "version": "0.1.0",
   "private": true,
+  "main": "electron/dist/main.js",
   "scripts": {
     "dev": "next dev",
     "build": "next build",
@@ -13,7 +14,8 @@
     "db:seed": "tsx prisma/seed.ts",
     "db:studio": "prisma studio",
     "test": "vitest run",
-    "test:watch": "vitest"
+    "test:watch": "vitest",
+    "electron:dev": "node electron/dev.js"
   },
   "dependencies": {
     "@prisma/client": "^6.6.0",
@@ -32,6 +34,7 @@
     "@types/react": "^19",
     "@types/react-dom": "^19",
     "@types/three": "^0.186.0",
+    "electron": "^44.3.0",
     "eslint": "^9",
     "eslint-config-next": "16.3.4",
     "prisma": "^6.6.0",

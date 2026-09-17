@@ -13,11 +13,10 @@ describe('Voice Agent Configuration', () => {
 
   it('should have system prompt with key instructions', () => {
     expect(SYSTEM_PROMPT).toContain('OPERO');
-    expect(SYSTEM_PROMPT).toContain('READ');
-    expect(SYSTEM_PROMPT).toContain('browser.open');
-    expect(SYSTEM_PROMPT).toContain('browser.type');
-    expect(SYSTEM_PROMPT).toContain('orders.search');
-    expect(SYSTEM_PROMPT).toContain('inventory.search');
+    expect(SYSTEM_PROMPT).toContain('SafetyManager');
+    expect(SYSTEM_PROMPT).toContain('browser tools');
+    expect(SYSTEM_PROMPT).toContain('computer.open_application');
+    expect(SYSTEM_PROMPT).toContain('permission');
   });
 
   it('should return AssemblyAI tool definitions', () => {

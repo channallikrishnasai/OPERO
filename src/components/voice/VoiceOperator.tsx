@@ -1,8 +1,39 @@
 'use client';
 
 import { useState, useRef, useCallback, useEffect } from 'react';
-import { SYSTEM_PROMPT, getAssemblyAITools, VOICE_AGENT_CONFIG } from '@/lib/voice/agent-config';
+import { SYSTEM_PROMPT, VOICE_AGENT_CONFIG } from '@/lib/voice/agent-config';
 import { ApprovalPanel } from './ApprovalPanel';
+import { eventBus } from '@/lib/core/events';
+import { Orchestrator } from '@/lib/orchestrator/Orchestrator';
+import { timingLogger } from '@/lib/core/timing';
+import { AckBrain } from '@/lib/voice/AckBrain';
+import { getReasoningMode, type ReasoningMode } from '@/lib/reasoning-mode';
+
+interface OperoToolsExecuteRequest {
+  tool: string;
+  input: Record<string, unknown>;
+  callId?: string;
+}
+
+interface OperoToolsExecuteResponse {
+  success: boolean;
+  data?: unknown;
+  requiresApproval?: boolean;
+  approvalId?: string;
+  action?: string;
+  description?: string;
+  riskLevel?: string;
+  error?: { code: string; message: string };
+}
+
+declare global {
+  interface Window {
+    opero?: {
+      runtime: { version: () => Promise<string>; platform: () => Promise<string> };
+      tools: { execute: (req: OperoToolsExecuteRequest) => Promise<OperoToolsExecuteResponse> };
+    };
+  }
+}
 
 export type VoiceState =
   | 'IDLE'
@@ -63,8 +94,27 @@ export function VoiceOperator({
   const readyRef = useRef(false);
   const sourceRef = useRef<MediaStreamAudioSourceNode | null>(null);
   const processedCallsRef = useRef<Set<string>>(new Set());
+  const pendingToolResultsRef = useRef<Array<{ callId: string; result: string }>>([]);
+  const lastEventRef = useRef<string | null>(null);
+  const orchestratorRef = useRef<Orchestrator | null>(null);
+  const ackBrainRef = useRef<AckBrain | null>(null);
+  const pendingAckRef = useRef<string | null>(null);
+  const userTranscriptRef = useRef<string>('');
+  const isReasoningRef = useRef(false);
+  const reasoningModeRef = useRef<ReasoningMode>('opero');
 
   const ASSEMBLYAI_SAMPLE_RATE = 24000;
+
+  useEffect(() => {
+    orchestratorRef.current = new Orchestrator(eventBus);
+    ackBrainRef.current = new AckBrain(eventBus);
+    reasoningModeRef.current = getReasoningMode();
+    return () => {
+      orchestratorRef.current?.stopSession();
+      orchestratorRef.current = null;
+      ackBrainRef.current = null;
+    };
+  }, []);
 
   const updateState = useCallback(
     (newState: VoiceState) => {
@@ -90,6 +140,16 @@ export function VoiceOperator({
     [onTranscript]
   );
 
+  const flushPendingToolResults = useCallback(() => {
+    if (lastEventRef.current !== 'reply.done' || pendingToolResultsRef.current.length === 0) return;
+    const ws = wsRef.current;
+    if (!ws || ws.readyState !== WebSocket.OPEN) return;
+    for (const pending of pendingToolResultsRef.current) {
+      ws.send(JSON.stringify({ type: 'tool.result', call_id: pending.callId, result: pending.result }));
+    }
+    pendingToolResultsRef.current = [];
+  }, []);
+
   const cleanup = useCallback(() => {
     readyRef.current = false;
     mediaStreamRef.current?.getTracks().forEach((t) => t.stop());
@@ -102,6 +162,12 @@ export function VoiceOperator({
     });
     scheduledSourcesRef.current.clear();
     processedCallsRef.current.clear();
+    pendingToolResultsRef.current = [];
+    lastEventRef.current = null;
+    pendingAckRef.current = null;
+    userTranscriptRef.current = '';
+    isReasoningRef.current = false;
+    ackBrainRef.current?.reset();
     mediaStreamRef.current = null;
     audioContextRef.current = null;
     audioWorkletNodeRef.current = null;
@@ -151,10 +217,288 @@ export function VoiceOperator({
     playbackTimeRef.current += audioBuffer.duration;
   }, []);
 
+  const sendReply = useCallback((text: string) => {
+    const ws = wsRef.current;
+    if (!ws || ws.readyState !== WebSocket.OPEN) return;
+    ws.send(JSON.stringify({ type: 'reply.create', instructions: text }));
+  }, []);
+
+  const handleBrainReasoning = useCallback(async (userText: string) => {
+    if (isReasoningRef.current || !userText.trim()) return;
+    isReasoningRef.current = true;
+    updateState('THINKING');
+
+    const thinkingActivity: ToolActivity = {
+      id: `brain-${Date.now()}`,
+      toolName: 'brain',
+      status: 'started',
+      summary: 'Reasoning...',
+      timestamp: new Date(),
+    };
+    addToolActivity(thinkingActivity);
+
+    try {
+      const history = transcript
+        .filter((e) => e.role === 'user' || e.role === 'agent')
+        .slice(-10)
+        .map((e) => ({ role: e.role === 'user' ? 'user' : 'assistant', content: e.text }));
+
+      const response = await fetch('/api/brain', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ transcript: userText, history }),
+      });
+
+      const result = await response.json();
+
+      if (!result.success) {
+        throw new Error(result.error || 'Brain reasoning failed');
+      }
+
+      if (result.toolCalls && result.toolCalls.length > 0) {
+        const tc = result.toolCalls[0];
+
+        const toolActivity: ToolActivity = {
+          id: tc.id,
+          toolName: tc.name,
+          status: 'started',
+          summary: `Executing ${tc.name}...`,
+          timestamp: new Date(),
+        };
+        addToolActivity(toolActivity);
+
+        const ipcAvailable = typeof window !== 'undefined' && !!window.opero?.tools?.execute;
+        const toolExecute = ipcAvailable
+          ? window.opero!.tools.execute
+          : (req: OperoToolsExecuteRequest) =>
+              fetch('/api/tools', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify(req),
+              }).then((r) => r.json() as Promise<OperoToolsExecuteResponse>);
+
+        const toolResult = await toolExecute({
+          tool: tc.name,
+          input: tc.arguments,
+          callId: tc.id,
+        });
+
+        if (toolResult.requiresApproval) {
+          setPendingApproval({
+            approvalId: toolResult.approvalId!,
+            toolName: tc.name,
+            description: toolResult.description || `Execute ${tc.name}`,
+            callId: tc.id,
+          });
+          const completedActivity: ToolActivity = {
+            ...toolActivity,
+            status: 'waiting_approval',
+            summary: `${tc.name}: Waiting for approval`,
+          };
+          addToolActivity(completedActivity);
+          sendReply(`I need your approval to ${toolResult.description || tc.name}.`);
+          isReasoningRef.current = false;
+          updateState('LISTENING');
+          return;
+        }
+
+        const completedActivity: ToolActivity = {
+          ...toolActivity,
+          status: toolResult.success ? 'completed' : 'failed',
+          summary: toolResult.success
+            ? `${tc.name}: ${Array.isArray(toolResult.data) ? toolResult.data.length + ' results' : 'completed'}`
+            : `${tc.name}: ${(toolResult.error as { message?: string })?.message || 'failed'}`,
+        };
+        addToolActivity(completedActivity);
+
+        const followUpHistory = [
+          ...history,
+          { role: 'user', content: userText },
+          { role: 'assistant', content: null, tool_calls: [{ id: tc.id, type: 'function', function: { name: tc.name, arguments: JSON.stringify(tc.arguments) } }] },
+          { role: 'tool', content: JSON.stringify(toolResult) },
+        ];
+
+        const followUpResponse = await fetch('/api/brain', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ transcript: 'Summarize the tool result for the user.', history: followUpHistory }),
+        });
+
+        const followUpResult = await followUpResponse.json();
+        const finalText = followUpResult.success && followUpResult.content
+          ? followUpResult.content
+          : toolResult.success
+            ? `Done. ${JSON.stringify(toolResult.data)}`
+            : `Failed: ${(toolResult.error as { message?: string })?.message || 'unknown error'}`;
+
+        addTranscript({ role: 'agent', text: finalText, timestamp: new Date() });
+        sendReply(finalText);
+      } else {
+        const text = result.content || "I'm not sure how to help with that.";
+        addTranscript({ role: 'agent', text, timestamp: new Date() });
+        sendReply(text);
+      }
+    } catch (err) {
+      console.error('[VoiceOperator] Brain reasoning failed:', err);
+      const fallback = 'Sorry, I encountered an error processing that. Could you try again?';
+      addTranscript({ role: 'agent', text: fallback, timestamp: new Date() });
+      sendReply(fallback);
+    } finally {
+      isReasoningRef.current = false;
+      updateState('LISTENING');
+    }
+  }, [transcript, updateState, addToolActivity, addTranscript, sendReply]);
+
+  const handleOperoReasoning = useCallback(async (userText: string) => {
+    if (isReasoningRef.current || !userText.trim()) return;
+    isReasoningRef.current = true;
+    updateState('THINKING');
+
+    const orch = orchestratorRef.current;
+    const ackBrain = ackBrainRef.current;
+    const sessionId = orch?.sessionId;
+
+    const turnId = orch?.handleUserTurn(userText);
+
+    if (ackBrain && turnId && sessionId) {
+      ackBrain.setTurnContext(sessionId, turnId);
+      const ackText = ackBrain.onUserTurnStarted();
+      if (ackText) {
+        pendingAckRef.current = ackText;
+        sendReply(ackText);
+        ackBrain.onAckSent(ackText);
+      }
+    }
+
+    const thinkingActivity: ToolActivity = {
+      id: `brain-${Date.now()}`,
+      toolName: 'brain',
+      status: 'started',
+      summary: 'Reasoning...',
+      timestamp: new Date(),
+    };
+    addToolActivity(thinkingActivity);
+
+    try {
+      const history = transcript
+        .filter((e) => e.role === 'user' || e.role === 'agent')
+        .slice(-10)
+        .map((e) => ({ role: e.role === 'user' ? 'user' : 'assistant', content: e.text }));
+
+      const brainResponse = await fetch('/api/brain', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ transcript: userText, history, sessionId, turnId }),
+      });
+
+      const brainResult = await brainResponse.json();
+
+      if (!brainResult.success) {
+        throw new Error(brainResult.error || 'Brain reasoning failed');
+      }
+
+      if (brainResult.toolCalls && brainResult.toolCalls.length > 0) {
+        const tc = brainResult.toolCalls[0];
+
+        const toolActivity: ToolActivity = {
+          id: tc.id,
+          toolName: tc.name,
+          status: 'started',
+          summary: `Executing ${tc.name}...`,
+          timestamp: new Date(),
+        };
+        addToolActivity(toolActivity);
+
+        const execResponse = await fetch('/api/brain/execute', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            tool: tc.name,
+            input: tc.arguments,
+            callId: tc.id,
+            sessionId,
+            turnId,
+          }),
+        });
+
+        const execResult = await execResponse.json();
+
+        if (execResult.requiresApproval) {
+          setPendingApproval({
+            approvalId: execResult.approvalId,
+            toolName: tc.name,
+            description: execResult.description || `Execute ${tc.name}`,
+            callId: tc.id,
+          });
+          const approvalActivity: ToolActivity = {
+            ...toolActivity,
+            status: 'waiting_approval',
+            summary: `${tc.name}: Waiting for approval`,
+          };
+          addToolActivity(approvalActivity);
+          sendReply(`I need your approval to ${execResult.description || tc.name}.`);
+          isReasoningRef.current = false;
+          updateState('LISTENING');
+          return;
+        }
+
+        const completedActivity: ToolActivity = {
+          ...toolActivity,
+          status: execResult.success ? 'completed' : 'failed',
+          summary: execResult.success
+            ? `${tc.name}: ${Array.isArray(execResult.data) ? execResult.data.length + ' results' : 'completed'}`
+            : `${tc.name}: ${(execResult.error as { message?: string })?.message || 'failed'}`,
+        };
+        addToolActivity(completedActivity);
+
+        const followUpHistory = [
+          ...history,
+          { role: 'user', content: userText },
+          { role: 'assistant', content: null, tool_calls: [{ id: tc.id, type: 'function', function: { name: tc.name, arguments: JSON.stringify(tc.arguments) } }] },
+          { role: 'tool', content: JSON.stringify(execResult) },
+        ];
+
+        const followUpResponse = await fetch('/api/brain', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ transcript: 'Summarize the tool result for the user.', history: followUpHistory, sessionId, turnId }),
+        });
+
+        const followUpResult = await followUpResponse.json();
+        const finalText = followUpResult.success && followUpResult.content
+          ? followUpResult.content
+          : execResult.success
+            ? `Done. ${JSON.stringify(execResult.data)}`
+            : `Failed: ${(execResult.error as { message?: string })?.message || 'unknown error'}`;
+
+        addTranscript({ role: 'agent', text: finalText, timestamp: new Date() });
+        sendReply(finalText);
+      } else {
+        const text = brainResult.content || "I'm not sure how to help with that.";
+        addTranscript({ role: 'agent', text, timestamp: new Date() });
+        sendReply(text);
+      }
+    } catch (err) {
+      console.error('[VoiceOperator] OPERO reasoning failed:', err);
+      const fallback = 'Sorry, I encountered an error processing that. Could you try again?';
+      addTranscript({ role: 'agent', text: fallback, timestamp: new Date() });
+      sendReply(fallback);
+    } finally {
+      if (turnId && sessionId) {
+        orch?.turnController.complete(sessionId);
+      }
+      isReasoningRef.current = false;
+      updateState('LISTENING');
+    }
+  }, [transcript, updateState, addToolActivity, addTranscript, sendReply]);
+
   const handleWebSocketMessage = useCallback(
     (event: MessageEvent) => {
       const msg = JSON.parse(event.data);
-      console.log('[VoiceOperator] WebSocket event:', msg.type, JSON.stringify(msg).slice(0, 200));
+      lastEventRef.current = msg.type;
+
+      const orch = orchestratorRef.current;
+      const sessionId = orch?.sessionId;
 
       switch (msg.type) {
         case 'session.ready':
@@ -166,6 +510,7 @@ export function VoiceOperator({
           break;
 
         case 'session.error':
+          console.error('[VoiceOperator] AssemblyAI session.error:', JSON.stringify({ code: msg.code, message: msg.message }));
           setError(`AssemblyAI error: ${msg.code || 'unknown'} - ${msg.message || 'No message'}`);
           updateState('ERROR');
           break;
@@ -179,20 +524,25 @@ export function VoiceOperator({
         case 'transcript.user.delta':
           if (state === 'SPEAKING') break;
           if (msg.text) {
-            addTranscript({
-              role: 'user',
-              text: msg.text,
-              timestamp: new Date(),
+            userTranscriptRef.current = msg.text;
+            setTranscript((prev) => {
+              const last = prev[prev.length - 1];
+              if (last?.role === 'user') {
+                return [...prev.slice(0, -1), { role: 'user' as const, text: msg.text, timestamp: last.timestamp }].slice(-20);
+              }
+              return [...prev, { role: 'user' as const, text: msg.text, timestamp: new Date() }].slice(-20);
             });
           }
           break;
 
         case 'transcript.agent.delta':
           if (msg.delta) {
-            addTranscript({
-              role: 'agent',
-              text: msg.delta,
-              timestamp: new Date(),
+            setTranscript((prev) => {
+              const last = prev[prev.length - 1];
+              if (last?.role === 'agent') {
+                return [...prev.slice(0, -1), { role: 'agent' as const, text: last.text + msg.delta, timestamp: last.timestamp }].slice(-20);
+              }
+              return [...prev, { role: 'agent' as const, text: msg.delta, timestamp: new Date() }].slice(-20);
             });
           }
           break;
@@ -210,6 +560,8 @@ export function VoiceOperator({
           break;
 
         case 'reply.done':
+          timingLogger.log({ event: 'voice.reply.done', timestamp: performance.now(), sessionId: sessionId ?? undefined });
+          flushPendingToolResults();
           if (state !== 'SPEAKING' && state !== 'THINKING') break;
           if (msg.status === 'interrupted') {
             scheduledSourcesRef.current.forEach((s) => {
@@ -232,20 +584,14 @@ export function VoiceOperator({
 
         case 'tool.call': {
           if (state !== 'LISTENING' && state !== 'THINKING' && state !== 'SPEAKING') {
-            console.log('[VoiceOperator] Ignoring tool.call in state:', state);
             break;
           }
           if (processedCallsRef.current.has(msg.call_id)) {
-            console.log('[VoiceOperator] Ignoring duplicate tool.call:', msg.call_id);
             break;
           }
           processedCallsRef.current.add(msg.call_id);
 
-          console.log('[VoiceOperator] tool.call received:', {
-            call_id: msg.call_id,
-            name: msg.name,
-            arguments: msg.arguments,
-          });
+          timingLogger.log({ event: 'tool.call.received', timestamp: performance.now(), sessionId: sessionId ?? undefined, toolCallId: msg.call_id, metadata: { toolName: msg.name } });
 
           const toolActivity: ToolActivity = {
             id: msg.call_id,
@@ -257,23 +603,43 @@ export function VoiceOperator({
           addToolActivity(toolActivity);
           updateState('THINKING');
 
-          const requestBody = {
-            tool: msg.name,
-            input: msg.arguments,
-          };
-          console.log('[VoiceOperator] POST /api/tools request:', requestBody);
+          const turnId = orch?.turnController.currentTurn ?? 'unknown';
 
-          fetch('/api/tools', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify(requestBody),
+          if (orch && sessionId) {
+            orch.handleToolCall(turnId, msg.call_id, msg.name, msg.arguments as Record<string, unknown>).then((result) => {
+              if (result.ack && wsRef.current?.readyState === WebSocket.OPEN) {
+                pendingAckRef.current = result.ack;
+                wsRef.current.send(JSON.stringify({ type: 'reply.create', instructions: result.ack }));
+              }
+
+              if (result.requiresApproval) {
+                setPendingApproval({
+                  approvalId: result.approvalId!,
+                  toolName: msg.name,
+                  description: `Execute ${msg.name}`,
+                  callId: msg.call_id,
+                });
+              }
+            });
+          }
+
+          const ipcAvailable = typeof window !== 'undefined' && !!window.opero?.tools?.execute;
+          const toolExecute: (req: OperoToolsExecuteRequest) => Promise<OperoToolsExecuteResponse> = ipcAvailable
+            ? window.opero!.tools.execute
+            : (req: OperoToolsExecuteRequest) =>
+                fetch('/api/tools', {
+                  method: 'POST',
+                  headers: { 'Content-Type': 'application/json' },
+                  body: JSON.stringify(req),
+                }).then((r) => r.json() as Promise<OperoToolsExecuteResponse>);
+
+          toolExecute({
+            tool: msg.name,
+            input: msg.arguments as Record<string, unknown>,
+            callId: msg.call_id,
           })
-            .then((response) => {
-              console.log('[VoiceOperator] /api/tools response status:', response.status);
-              return response.json();
-            })
             .then((result) => {
-              console.log('[VoiceOperator] /api/tools result:', JSON.stringify(result).slice(0, 500));
+              timingLogger.log({ event: 'tool.execution.completed', timestamp: performance.now(), sessionId: sessionId ?? undefined, toolCallId: msg.call_id, metadata: { success: result.success } });
 
               if (result.requiresApproval) {
                 const approvalActivity: ToolActivity = {
@@ -284,13 +650,13 @@ export function VoiceOperator({
                 addToolActivity(approvalActivity);
 
                 setPendingApproval({
-                  approvalId: result.approvalId,
-                  toolName: result.action,
-                  description: result.description,
+                  approvalId: result.approvalId!,
+                  toolName: result.action!,
+                  description: result.description!,
                   callId: msg.call_id,
                 });
 
-                const toolResult = {
+                const toolResultPayload = {
                   type: 'tool.result',
                   call_id: msg.call_id,
                   result: JSON.stringify({
@@ -298,32 +664,31 @@ export function VoiceOperator({
                     requiresApproval: true,
                     approvalId: result.approvalId,
                     description: result.description,
-                    message: result.message,
                   }),
                 };
-                console.log('[VoiceOperator] Sending tool.result (approval):', toolResult);
-                wsRef.current?.send(JSON.stringify(toolResult));
+                pendingToolResultsRef.current.push({ callId: msg.call_id, result: toolResultPayload.result });
+                flushPendingToolResults();
               } else {
                 const completedActivity: ToolActivity = {
                   ...toolActivity,
                   status: result.success ? 'completed' : 'failed',
                   summary: result.success
                     ? `${msg.name}: ${Array.isArray(result.data) ? result.data.length + ' results' : 'completed'}`
-                    : `${msg.name}: ${result.error?.message || 'failed'}`,
+                    : `${msg.name}: ${(result.error as { message?: string })?.message || 'failed'}`,
                 };
                 addToolActivity(completedActivity);
 
-                const toolResult = {
+                const toolResultPayload = {
                   type: 'tool.result',
                   call_id: msg.call_id,
                   result: JSON.stringify(result),
                 };
-                console.log('[VoiceOperator] Sending tool.result:', toolResult);
-                wsRef.current?.send(JSON.stringify(toolResult));
+                pendingToolResultsRef.current.push({ callId: msg.call_id, result: toolResultPayload.result });
+                flushPendingToolResults();
               }
             })
-            .catch((err) => {
-              console.error('[VoiceOperator] /api/tools fetch error:', err);
+            .catch((err: unknown) => {
+              timingLogger.log({ event: 'tool.execution.failed', timestamp: performance.now(), sessionId: sessionId ?? undefined, toolCallId: msg.call_id, metadata: { error: err instanceof Error ? err.message : 'Unknown' } });
               const failedActivity: ToolActivity = {
                 ...toolActivity,
                 status: 'failed',
@@ -331,21 +696,19 @@ export function VoiceOperator({
               };
               addToolActivity(failedActivity);
 
-              wsRef.current?.send(
-                JSON.stringify({
-                  type: 'tool.result',
-                  call_id: msg.call_id,
-                  result: JSON.stringify({
-                    success: false,
-                    error: { code: 'NETWORK_ERROR', message: 'Failed to reach server.' },
-                  }),
-                })
-              );
+              const errorResult = JSON.stringify({
+                success: false,
+                error: { code: 'EXECUTION_ERROR', message: err instanceof Error ? err.message : 'Tool execution failed.' },
+              });
+              pendingToolResultsRef.current.push({ callId: msg.call_id, result: errorResult });
+              flushPendingToolResults();
             });
           break;
         }
 
         case 'input.speech.started':
+          pendingAckRef.current = null;
+          timingLogger.log({ event: 'voice.speech.started', timestamp: performance.now(), sessionId: sessionId ?? undefined });
           if (state === 'SPEAKING') {
             scheduledSourcesRef.current.forEach((s) => {
               try { s.stop(); } catch {}
@@ -356,14 +719,25 @@ export function VoiceOperator({
           }
           break;
 
-        case 'input.speech.stopped':
+        case 'input.speech.stopped': {
+          const accumulatedText = userTranscriptRef.current.trim();
+          if (accumulatedText && !isReasoningRef.current) {
+            if (reasoningModeRef.current === 'opero') {
+              handleOperoReasoning(accumulatedText);
+            } else {
+              handleBrainReasoning(accumulatedText);
+            }
+          }
+          userTranscriptRef.current = '';
           break;
+        }
       }
     },
-    [updateState, addToolActivity, addTranscript, playAudioChunk]
+    [updateState, addToolActivity, addTranscript, playAudioChunk, flushPendingToolResults, handleBrainReasoning, handleOperoReasoning]
   );
 
   const stopVoice = useCallback(() => {
+    orchestratorRef.current?.stop();
     scheduledSourcesRef.current.forEach((s) => {
       try { s.stop(); } catch {}
     });
@@ -376,12 +750,19 @@ export function VoiceOperator({
     setTimeout(() => {
       wsRef.current?.close();
       cleanup();
+      orchestratorRef.current?.stopSession();
       updateState('IDLE');
     }, 500);
   }, [updateState, cleanup]);
 
   const handleApprovalResolved = useCallback((approvalId: string, status: string, toolResult?: unknown) => {
     if (pendingApproval && pendingApproval.approvalId === approvalId) {
+      if (status === 'APPROVED') {
+        orchestratorRef.current?.safetyManager.approve(approvalId);
+      } else {
+        orchestratorRef.current?.safetyManager.reject(approvalId);
+      }
+
       const completedActivity: ToolActivity = {
         id: pendingApproval.callId,
         toolName: pendingApproval.toolName,
@@ -399,7 +780,6 @@ export function VoiceOperator({
           call_id: pendingApproval.callId,
           result: JSON.stringify(toolResult ?? { success: true, data: { approved: true } }),
         };
-        console.log('[VoiceOperator] Sending tool.result after approval:', resultPayload);
         wsRef.current.send(JSON.stringify(resultPayload));
       }
 
@@ -413,6 +793,11 @@ export function VoiceOperator({
     setToolActivities([]);
     readyRef.current = false;
     updateState('CONNECTING');
+
+    const orch = orchestratorRef.current;
+    if (orch) {
+      orch.startSession();
+    }
 
     try {
       const tokenResponse = await fetch('/api/assemblyai/token');
@@ -498,7 +883,6 @@ export function VoiceOperator({
       wsRef.current = ws;
 
       ws.onopen = () => {
-        const tools = getAssemblyAITools();
         const sessionUpdate = {
           type: 'session.update',
           session: {
@@ -507,11 +891,15 @@ export function VoiceOperator({
             output: {
               voice: VOICE_AGENT_CONFIG.voice.voice_id,
             },
-            tools: tools,
+            input: {
+              turn_detection: {
+                min_silence: VOICE_AGENT_CONFIG.turn_detection.min_silence,
+              },
+            },
+            tools: [],
           },
         };
-        console.log('[VoiceOperator] Sending session.update with', tools.length, 'tools');
-        console.log('[VoiceOperator] Tool names:', tools.map(t => t.name).join(', '));
+        console.log('[VoiceOperator] Sending session.update:', JSON.stringify(sessionUpdate, null, 2));
         ws.send(JSON.stringify(sessionUpdate));
       };
 

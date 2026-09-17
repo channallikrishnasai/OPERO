@@ -41,12 +41,22 @@ export interface HandoffResult {
   reason?: string;
 }
 
+export interface TabInfo {
+  tabId: string;
+  url: string;
+  title: string;
+  active: boolean;
+}
+
 class BrowserSession {
   private browser: Browser | null = null;
   private context: BrowserContext | null = null;
   private page: Page | null = null;
   private launching = false;
   private actionLedger = new Map<string, ActionLedgerEntry>();
+  private tabs = new Map<string, Page>();
+  private activeTabId: string | null = null;
+  private tabIdCounter = 0;
 
   private normalizeInput(toolName: string, input?: string): string {
     if (!input) return '';
@@ -113,7 +123,11 @@ class BrowserSession {
   async ensureBrowser(): Promise<Browser> {
     if (this.browser?.isConnected()) return this.browser;
     if (this.launching) {
+      const startWait = Date.now();
       while (this.launching) {
+        if (Date.now() - startWait > 30000) {
+          throw new BrowserSessionError('LAUNCH_TIMEOUT', 'Browser launch timed out after 30 seconds');
+        }
         await new Promise((r) => setTimeout(r, 100));
       }
       if (this.browser?.isConnected()) return this.browser;
@@ -139,6 +153,9 @@ class BrowserSession {
       });
 
       this.page = await this.context.newPage();
+      this.tabIdCounter = 1;
+      this.activeTabId = 'tab-1';
+      this.tabs.set('tab-1', this.page);
       return this.browser;
     } finally {
       this.launching = false;
@@ -146,11 +163,17 @@ class BrowserSession {
   }
 
   async getPage(): Promise<Page> {
-    if (this.page && !this.page.isClosed()) return this.page;
+    if (this.activeTabId) {
+      const activePage = this.tabs.get(this.activeTabId);
+      if (activePage && !activePage.isClosed()) return activePage;
+    }
 
     await this.ensureBrowser();
     if (!this.context) throw new BrowserSessionError('CONTEXT_NOT_AVAILABLE', 'Browser context not available');
     this.page = await this.context.newPage();
+    this.tabIdCounter++;
+    this.activeTabId = `tab-${this.tabIdCounter}`;
+    this.tabs.set(this.activeTabId, this.page);
     return this.page;
   }
 
@@ -689,7 +712,9 @@ class BrowserSession {
 
   async close(): Promise<void> {
     try {
-      await this.page?.close();
+      for (const [, tabPage] of this.tabs) {
+        try { await tabPage.close(); } catch { /* ignore */ }
+      }
       await this.context?.close();
       await this.browser?.close();
     } catch {
@@ -698,11 +723,159 @@ class BrowserSession {
     this.page = null;
     this.context = null;
     this.browser = null;
+    this.tabs.clear();
+    this.activeTabId = null;
+    this.tabIdCounter = 0;
     this.actionLedger.clear();
+  }
+
+  getActiveTabId(): string | null {
+    return this.activeTabId;
+  }
+
+  async listTabs(): Promise<TabInfo[]> {
+    if (this.tabs.size === 0) {
+      await this.ensureBrowser();
+    }
+
+    const result: TabInfo[] = [];
+    for (const [tabId, tabPage] of this.tabs) {
+      if (tabPage.isClosed()) continue;
+      try {
+        result.push({
+          tabId,
+          url: tabPage.url(),
+          title: await tabPage.title(),
+          active: tabId === this.activeTabId,
+        });
+      } catch {
+        result.push({
+          tabId,
+          url: '',
+          title: '',
+          active: tabId === this.activeTabId,
+        });
+      }
+    }
+    return result;
+  }
+
+  async createNewTab(url?: string): Promise<TabInfo> {
+    await this.ensureBrowser();
+    if (!this.context) throw new BrowserSessionError('CONTEXT_NOT_AVAILABLE', 'Browser context not available');
+
+    const newPage = await this.context.newPage();
+    this.tabIdCounter++;
+    const newTabId = `tab-${this.tabIdCounter}`;
+    this.tabs.set(newTabId, newPage);
+    this.activeTabId = newTabId;
+    this.page = newPage;
+
+    if (url) {
+      const normalized = url.startsWith('http') ? url : `https://${url}`;
+      await newPage.goto(normalized, { waitUntil: 'domcontentloaded', timeout: 30000 });
+    }
+
+    return {
+      tabId: newTabId,
+      url: newPage.url(),
+      title: await newPage.title(),
+      active: true,
+    };
+  }
+
+  async switchTab(tabId: string): Promise<TabInfo> {
+    const targetPage = this.tabs.get(tabId);
+    if (!targetPage) {
+      throw new BrowserSessionError('TAB_NOT_FOUND', `Tab "${tabId}" not found. Use browser.list_tabs to see available tabs.`);
+    }
+    if (targetPage.isClosed()) {
+      this.tabs.delete(tabId);
+      throw new BrowserSessionError('TAB_CLOSED', `Tab "${tabId}" is already closed.`);
+    }
+
+    this.activeTabId = tabId;
+    this.page = targetPage;
+
+    return {
+      tabId,
+      url: targetPage.url(),
+      title: await targetPage.title(),
+      active: true,
+    };
+  }
+
+  async closeTab(tabId: string): Promise<{ closed: boolean; activeTab: TabInfo }> {
+    const targetPage = this.tabs.get(tabId);
+    if (!targetPage) {
+      throw new BrowserSessionError('TAB_NOT_FOUND', `Tab "${tabId}" not found. Use browser.list_tabs to see available tabs.`);
+    }
+
+    const wasActive = tabId === this.activeTabId;
+    const remainingTabIds = Array.from(this.tabs.keys()).filter((id) => id !== tabId);
+
+    if (remainingTabIds.length === 0) {
+      await this.ensureBrowser();
+      if (!this.context) throw new BrowserSessionError('CONTEXT_NOT_AVAILABLE', 'Browser context not available');
+
+      try { await targetPage.close(); } catch { /* ignore */ }
+      this.tabs.delete(tabId);
+
+      const freshPage = await this.context.newPage();
+      this.tabIdCounter++;
+      const freshTabId = `tab-${this.tabIdCounter}`;
+      this.tabs.set(freshTabId, freshPage);
+      this.activeTabId = freshTabId;
+      this.page = freshPage;
+
+      return {
+        closed: true,
+        activeTab: { tabId: freshTabId, url: freshPage.url(), title: '', active: true },
+      };
+    }
+
+    try { await targetPage.close(); } catch { /* ignore */ }
+    this.tabs.delete(tabId);
+
+    if (wasActive) {
+      const nextTabId = remainingTabIds[0];
+      const nextPage = this.tabs.get(nextTabId)!;
+      this.activeTabId = nextTabId;
+      this.page = nextPage;
+
+      return {
+        closed: true,
+        activeTab: { tabId: nextTabId, url: nextPage.url(), title: await nextPage.title(), active: true },
+      };
+    }
+
+    const activePage = this.tabs.get(this.activeTabId!)!;
+    return {
+      closed: true,
+      activeTab: { tabId: this.activeTabId!, url: activePage.url(), title: await activePage.title(), active: true },
+    };
   }
 
   resetLedger(): void {
     this.actionLedger.clear();
+  }
+
+  async resetTabs(): Promise<void> {
+    for (const [, tabPage] of this.tabs) {
+      try { await tabPage.close(); } catch { /* ignore */ }
+    }
+    this.tabs.clear();
+    this.activeTabId = null;
+    this.tabIdCounter = 0;
+    this.page = null;
+
+    if (this.browser?.isConnected() && this.context) {
+      const freshPage = await this.context.newPage();
+      this.tabIdCounter = 1;
+      this.activeTabId = 'tab-1';
+      this.tabs.set('tab-1', freshPage);
+      this.page = freshPage;
+    }
   }
 
   private async findLocator(page: Page, target: string) {

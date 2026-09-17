@@ -44,7 +44,7 @@ async function execute(): Promise<ToolResult<BrowserBackOutput>> {
 export const browserBackTool: ToolDefinition<Record<string, never>, BrowserBackOutput> = {
   name: 'browser.back',
   description: 'Navigate the browser back one page in history.',
-  permission: ToolPermission.SUGGEST,
+  permission: ToolPermission.EXECUTE,
   inputSchema: {
     type: 'object',
     properties: {},

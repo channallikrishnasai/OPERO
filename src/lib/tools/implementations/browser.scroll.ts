@@ -49,7 +49,7 @@ async function execute(input: BrowserScrollInput): Promise<ToolResult<BrowserScr
 export const browserScrollTool: ToolDefinition<BrowserScrollInput, BrowserScrollOutput> = {
   name: 'browser.scroll',
   description: 'Scroll the page in a given direction. Default scroll amount is 500 pixels.',
-  permission: ToolPermission.SUGGEST,
+  permission: ToolPermission.EXECUTE,
   inputSchema: {
     type: 'object',
     properties: {

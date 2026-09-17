@@ -49,7 +49,7 @@ export const browserNavigateTool: ToolDefinition<BrowserNavigateInput, BrowserNa
   name: 'browser.navigate',
   description:
     'Navigate the current browser tab to a URL. Use this when the user wants to go to a specific page within the current browser session.',
-  permission: ToolPermission.SUGGEST,
+  permission: ToolPermission.EXECUTE,
   inputSchema: {
     type: 'object',
     properties: {

@@ -49,7 +49,7 @@ export const browserOpenTool: ToolDefinition<BrowserOpenInput, BrowserOpenOutput
   name: 'browser.open',
   description:
     'Open a URL in the controlled browser. Use this when the user asks to open a website. The browser will navigate to the URL and return the page title and final URL.',
-  permission: ToolPermission.SUGGEST,
+  permission: ToolPermission.EXECUTE,
   inputSchema: {
     type: 'object',
     properties: {

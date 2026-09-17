@@ -52,7 +52,7 @@ export const browserTypeTool: ToolDefinition<BrowserTypeInput, BrowserTypeOutput
   name: 'browser.type',
   description:
     'Type text into an input field. Identify the field by its label, placeholder, name attribute, or CSS selector. The field will be focused and cleared before typing.',
-  permission: ToolPermission.APPROVE,
+  permission: ToolPermission.EXECUTE,
   inputSchema: {
     type: 'object',
     properties: {

@@ -72,7 +72,7 @@ describe('Browser Tools', () => {
   describe('browser.open', () => {
     it('has correct metadata', () => {
       expect(browserOpenTool.name).toBe('browser.open');
-      expect(browserOpenTool.permission).toBe('SUGGEST');
+      expect(browserOpenTool.permission).toBe('EXECUTE');
       expect(browserOpenTool.inputSchema.required).toContain('url');
     });
 
@@ -97,7 +97,7 @@ describe('Browser Tools', () => {
   describe('browser.navigate', () => {
     it('has correct metadata', () => {
       expect(browserNavigateTool.name).toBe('browser.navigate');
-      expect(browserNavigateTool.permission).toBe('SUGGEST');
+      expect(browserNavigateTool.permission).toBe('EXECUTE');
     });
 
     it('navigates successfully', async () => {
@@ -125,7 +125,7 @@ describe('Browser Tools', () => {
   describe('browser.click', () => {
     it('has correct metadata', () => {
       expect(browserClickTool.name).toBe('browser.click');
-      expect(browserClickTool.permission).toBe('APPROVE');
+      expect(browserClickTool.permission).toBe('EXECUTE');
       expect(browserClickTool.inputSchema.required).toContain('target');
     });
 
@@ -139,7 +139,7 @@ describe('Browser Tools', () => {
   describe('browser.type', () => {
     it('has correct metadata', () => {
       expect(browserTypeTool.name).toBe('browser.type');
-      expect(browserTypeTool.permission).toBe('APPROVE');
+      expect(browserTypeTool.permission).toBe('EXECUTE');
       expect(browserTypeTool.inputSchema.required).toContain('target');
       expect(browserTypeTool.inputSchema.required).toContain('text');
     });
@@ -154,7 +154,7 @@ describe('Browser Tools', () => {
   describe('browser.press', () => {
     it('has correct metadata', () => {
       expect(browserPressTool.name).toBe('browser.press');
-      expect(browserPressTool.permission).toBe('SUGGEST');
+      expect(browserPressTool.permission).toBe('EXECUTE');
       expect(browserPressTool.inputSchema.required).toContain('key');
     });
 
@@ -168,7 +168,7 @@ describe('Browser Tools', () => {
   describe('browser.scroll', () => {
     it('has correct metadata', () => {
       expect(browserScrollTool.name).toBe('browser.scroll');
-      expect(browserScrollTool.permission).toBe('SUGGEST');
+      expect(browserScrollTool.permission).toBe('EXECUTE');
       expect(browserScrollTool.inputSchema.required).toContain('direction');
     });
 
@@ -183,7 +183,7 @@ describe('Browser Tools', () => {
   describe('browser.back', () => {
     it('has correct metadata', () => {
       expect(browserBackTool.name).toBe('browser.back');
-      expect(browserBackTool.permission).toBe('SUGGEST');
+      expect(browserBackTool.permission).toBe('EXECUTE');
     });
 
     it('goes back', async () => {
@@ -212,17 +212,14 @@ describe('Browser Tools', () => {
       expect(browserScreenshotTool.permission).toBe('READ');
     });
 
-    it('SUGGEST tools need user confirmation', () => {
-      expect(browserOpenTool.permission).toBe('SUGGEST');
-      expect(browserNavigateTool.permission).toBe('SUGGEST');
-      expect(browserPressTool.permission).toBe('SUGGEST');
-      expect(browserScrollTool.permission).toBe('SUGGEST');
-      expect(browserBackTool.permission).toBe('SUGGEST');
-    });
-
-    it('APPROVE tools need formal approval', () => {
-      expect(browserClickTool.permission).toBe('APPROVE');
-      expect(browserTypeTool.permission).toBe('APPROVE');
+    it('browser tools are auto-executable', () => {
+      expect(browserOpenTool.permission).toBe('EXECUTE');
+      expect(browserNavigateTool.permission).toBe('EXECUTE');
+      expect(browserPressTool.permission).toBe('EXECUTE');
+      expect(browserScrollTool.permission).toBe('EXECUTE');
+      expect(browserBackTool.permission).toBe('EXECUTE');
+      expect(browserClickTool.permission).toBe('EXECUTE');
+      expect(browserTypeTool.permission).toBe('EXECUTE');
     });
   });
 });

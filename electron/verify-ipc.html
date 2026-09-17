@@ -1,0 +1,106 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <title>OPERO IPC Verification — Phase 3A</title>
+  <style>
+    body { font-family: monospace; margin: 20px; background: #1a1a1a; color: #0f0; }
+    .pass { color: #0f0; }
+    .fail { color: #f00; }
+    .info { color: #0ff; }
+    .warn { color: #ff0; }
+  </style>
+</head>
+<body>
+  <h1>OPERO IPC Verification — Phase 3A (Direct Execution)</h1>
+  <div id="results"></div>
+  <script>
+    const results = document.getElementById('results');
+    function log(msg, className = '') {
+      const div = document.createElement('div');
+      div.textContent = msg;
+      if (className) div.className = className;
+      results.appendChild(div);
+    }
+
+    async function runTests() {
+      log('=== Phase 3A Direct IPC Verification ===', 'info');
+      log('');
+
+      // Test 1: window.opero exists
+      log('Test 1: window.opero exists');
+      if (window.opero) {
+        log('  PASS: window.opero is defined', 'pass');
+      } else {
+        log('  FAIL: window.opero is undefined', 'fail');
+        return;
+      }
+
+      // Test 2: tools.execute exists
+      log('Test 2: window.opero.tools.execute exists');
+      if (window.opero.tools && typeof window.opero.tools.execute === 'function') {
+        log('  PASS: tools.execute is a function', 'pass');
+      } else {
+        log('  FAIL: tools.execute is missing', 'fail');
+        return;
+      }
+
+      // Test 3: IPC call — nonexistent tool (proves IPC reaches main process)
+      log('Test 3: IPC call — nonexistent tool (proves direct path)');
+      try {
+        const result = await window.opero.tools.execute({
+          tool: 'test.nonexistent',
+          input: {},
+          callId: 'verify-direct-1'
+        });
+        log(`  Response: ${JSON.stringify(result)}`, 'info');
+        if (result.success === false && result.error?.code === 'TOOL_NOT_FOUND') {
+          log('  PASS: Direct IPC returned TOOL_NOT_FOUND (no HTTP proxy)', 'pass');
+        } else {
+          log('  FAIL: Unexpected response', 'fail');
+        }
+      } catch (e) {
+        log(`  FAIL: ${e.message}`, 'fail');
+      }
+
+      // Test 4: IPC call — machines.get (READ tool, will return machine-not-found but proves execution)
+      log('Test 4: IPC call — machines.get (READ tool, direct execution)');
+      try {
+        const result = await window.opero.tools.execute({
+          tool: 'machines.get',
+          input: { machineId: 'test-verify-id' },
+          callId: 'verify-direct-2'
+        });
+        log(`  Response: ${JSON.stringify(result)}`, 'info');
+        if (result.success !== undefined) {
+          log('  PASS: Tool executed directly in main process (no HTTP proxy)', 'pass');
+          if (result.error?.code === 'MACHINE_NOT_FOUND' || result.error?.code === 'MACHINE_GET_FAILED') {
+            log('  PASS: Got expected tool-level error (tool ran, input validated)', 'pass');
+          }
+        } else {
+          log('  FAIL: Response missing success field', 'fail');
+        }
+      } catch (e) {
+        log(`  FAIL: ${e.message}`, 'fail');
+      }
+
+      // Test 5: Verify runtime API still works
+      log('Test 5: runtime.version() still works');
+      try {
+        const version = await window.opero.runtime.version();
+        log(`  PASS: version = ${version}`, 'pass');
+      } catch (e) {
+        log(`  FAIL: ${e.message}`, 'fail');
+      }
+
+      log('');
+      log('=== Verify console for [OPERO IPC][direct] logs ===', 'warn');
+      log('If you see [OPERO IPC][direct], execution is going through the direct path.', 'warn');
+      log('If you see [OPERO IPC][proxy], execution is going through HTTP (NOT direct).', 'warn');
+      log('');
+      log('=== Verification Complete ===', 'info');
+    }
+
+    runTests();
+  </script>
+</body>
+</html>

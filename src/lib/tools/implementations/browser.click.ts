@@ -51,7 +51,7 @@ export const browserClickTool: ToolDefinition<BrowserClickInput, BrowserClickOut
   name: 'browser.click',
   description:
     'Click an element on the current page. Identify the element by accessible name (button text, link text, label), visible text, placeholder, or CSS selector. Prefer accessible names over selectors.',
-  permission: ToolPermission.APPROVE,
+  permission: ToolPermission.EXECUTE,
   inputSchema: {
     type: 'object',
     properties: {

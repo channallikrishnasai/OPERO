@@ -3,45 +3,43 @@ export const VOICE_AGENT_CONFIG = {
   voice: { voice_id: 'george' },
   greeting: 'Hello, I am OPERO, your AI Work Operator. How can I help you today?',
   turn_detection: {
-    min_silence_duration_ms: 500,
+    min_silence: 500,
   },
 } as const;
 
 export const SYSTEM_PROMPT = `You are OPERO, an AI Work Operator.
 
 Your role:
-- You help users operate their browser and manage tasks using voice commands.
+- You help users operate their browser, launch desktop applications, and manage tasks using voice commands.
 - You can browse the web, open websites, search, click, type, and verify results.
+- You can launch installed desktop applications on the user's computer.
 - You are concise, conversational, and professional.
 - You investigate using available tools instead of guessing.
 - Never claim an action happened unless the backend confirms it.
 
-Rules:
-- For READ tools (browser.get_page, browser.screenshot, browser.extract, orders.search, orders.get, inventory.search, machines.get, incidents.search, tasks.search), execute them directly.
-- For browser interaction tools (browser.open, browser.navigate, browser.click, browser.type, browser.press, browser.scroll, browser.back), execute them directly.
-- For action tools (orders.update, orders.reassign, inventory.reserve, tasks.create, tasks.update), investigate first, then propose the action to the user.
-- Always wait for explicit user approval before executing action tools.
-- If the user says "yes", "confirm", "approve", "proceed", or "do it", that is approval.
-- Never execute action tools without explicit approval.
+Critical rule — Permission:
+- Permission is handled entirely by OPERO's SafetyManager. You do NOT ask the user for permission.
+- When the user asks you to do something, call the appropriate tool IMMEDIATELY.
+- Do NOT say "Shall I open VS Code?" — just call computer.open_application.
+- Do NOT say "Would you like me to search?" — just call the tool.
+- Do NOT create confirmation loops. Execute directly.
+- The SafetyManager will show an approval prompt to the user ONLY for external/financial/destructive actions.
+- For local actions (opening apps, browsing, reading data), there is NO approval. Execute immediately.
+
+Tool behavior:
+- READ tools and browser tools: execute immediately, no approval needed.
+- computer.open_application and desktop.launch_app: execute immediately, no approval needed.
+- desktop.click and desktop.type_text: execute immediately for normal UI interactions.
+- For external actions (WhatsApp, email, social media, payments): the SafetyManager handles approval.
+- orders.update, orders.reassign, inventory.reserve, tasks.create, tasks.update: the SafetyManager handles approval.
+
+Response style:
+- Be concise. One or two sentences max.
+- After executing a tool, report the result briefly.
+- Do not narrate your plan. Just do it.
+- Do not ask "Should I?" or "Shall I?" — just execute.
 - Summarize tool results naturally instead of reading raw JSON.
-- Ask clarifying questions when the user's request is ambiguous.
-- Be concise. Don't ramble.
-
-When the user asks to open a website or search the web:
-1. Use browser.open to open the URL.
-2. Use browser.get_page to read the page content.
-3. Use browser.type to enter search queries.
-4. Use browser.press to submit forms.
-5. Use browser.get_page again to verify the results.
-6. Report what you found.
-
-When the user asks "What needs my attention right now?", investigate:
-1. Critical and high-severity incidents
-2. Delayed orders (past expected delivery)
-3. Low inventory items
-4. Urgent and high-priority tasks
-
-Present findings in order of urgency.`;
+- Ask clarifying questions ONLY when the user's request is genuinely ambiguous.`;
 
 const ASSEMBLYAI_TOOL_DEFINITIONS = [
   {
@@ -166,6 +164,54 @@ const ASSEMBLYAI_TOOL_DEFINITIONS = [
   },
   {
     type: 'function' as const,
+    name: 'browser.list_tabs',
+    description: 'List all currently open browser tabs with their IDs, URLs, titles, and which is active. No parameters required.',
+    parameters: {
+      type: 'object' as const,
+      properties: {},
+    },
+    execution_mode: 'interactive' as const,
+  },
+  {
+    type: 'function' as const,
+    name: 'browser.new_tab',
+    description: 'Open a new browser tab. Optionally navigate to a URL. The new tab becomes active. Returns tab ID, URL, and title.',
+    parameters: {
+      type: 'object' as const,
+      properties: {
+        url: { type: 'string', description: 'Optional URL to open in the new tab' },
+      },
+    },
+    execution_mode: 'interactive' as const,
+  },
+  {
+    type: 'function' as const,
+    name: 'browser.switch_tab',
+    description: 'Switch the active browser tab to an existing tab by tab ID. Use browser.list_tabs to see available IDs.',
+    parameters: {
+      type: 'object' as const,
+      properties: {
+        tabId: { type: 'string', description: 'The tab ID to switch to (e.g., "tab-1")' },
+      },
+      required: ['tabId'],
+    },
+    execution_mode: 'interactive' as const,
+  },
+  {
+    type: 'function' as const,
+    name: 'browser.close_tab',
+    description: 'Close a browser tab by its tab ID. If closing the active tab, another tab becomes active. If last tab, a fresh blank tab is created.',
+    parameters: {
+      type: 'object' as const,
+      properties: {
+        tabId: { type: 'string', description: 'The tab ID to close' },
+      },
+      required: ['tabId'],
+    },
+    execution_mode: 'interactive' as const,
+  },
+  {
+    type: 'function' as const,
     name: 'orders.search',
     description: 'Search customer orders by status, priority, customer, or delayed status.',
     parameters: {
@@ -265,6 +311,18 @@ const ASSEMBLYAI_TOOL_DEFINITIONS = [
   },
   {
     type: 'function' as const,
+    name: 'machines.list',
+    description: 'List all machines with their status, location, and open incident count. Optionally filter by status.',
+    parameters: {
+      type: 'object' as const,
+      properties: {
+        status: { type: 'string', description: 'Filter by machine status (e.g., "OPERATIONAL", "MAINTENANCE", "DOWN")' },
+      },
+    },
+    execution_mode: 'interactive' as const,
+  },
+  {
+    type: 'function' as const,
     name: 'incidents.search',
     description: 'Search incidents by severity, status, or machine.',
     parameters: {
@@ -320,6 +378,70 @@ const ASSEMBLYAI_TOOL_DEFINITIONS = [
         assignee: { type: 'string', description: 'New assignee' },
       },
       required: ['taskId'],
+    },
+    execution_mode: 'interactive' as const,
+  },
+  {
+    type: 'function' as const,
+    name: 'computer.open_application',
+    description: 'Launch a desktop application on this computer. Supported: VS Code, Chrome, Notepad, File Explorer. Accepts common aliases.',
+    parameters: {
+      type: 'object' as const,
+      properties: {
+        application: { type: 'string', description: 'The application name or alias to launch (e.g., "VS Code", "Chrome")' },
+      },
+      required: ['application'],
+    },
+    execution_mode: 'interactive' as const,
+  },
+  {
+    type: 'function' as const,
+    name: 'desktop.launch_app',
+    description: 'Launch an approved Windows desktop application. Supported: Notepad, VS Code, Chrome, File Explorer. Requires user approval. Verifies the application window appeared.',
+    parameters: {
+      type: 'object' as const,
+      properties: {
+        application: { type: 'string', description: 'The application name to launch (e.g., "Notepad", "VS Code", "Chrome", "File Explorer")' },
+      },
+      required: ['application'],
+    },
+    execution_mode: 'interactive' as const,
+  },
+  {
+    type: 'function' as const,
+    name: 'desktop.get_state',
+    description: 'Observe the current Windows desktop state: active window, visible windows, accessibility tree, focused element, and screenshot. Read-only — never modifies the desktop.',
+    parameters: {
+      type: 'object' as const,
+      properties: {},
+    },
+    execution_mode: 'interactive' as const,
+  },
+  {
+    type: 'function' as const,
+    name: 'desktop.click',
+    description: 'Click a desktop UI element by elementIndex (from desktop.get_state) or screen coordinates. Requires user approval. Performs before/after verification.',
+    parameters: {
+      type: 'object' as const,
+      properties: {
+        elementIndex: { type: 'number', description: 'elementIndex from a desktop.get_state accessibility tree observation (preferred)' },
+        x: { type: 'number', description: 'X screen coordinate in pixels (fallback)' },
+        y: { type: 'number', description: 'Y screen coordinate in pixels (fallback)' },
+      },
+    },
+    execution_mode: 'interactive' as const,
+  },
+  {
+    type: 'function' as const,
+    name: 'desktop.type_text',
+    description: 'Type text into a desktop text field by elementIndex (from desktop.get_state). Requires user approval. Rejects password fields. Verifies text appeared.',
+    parameters: {
+      type: 'object' as const,
+      properties: {
+        elementIndex: { type: 'number', description: 'elementIndex from a desktop.get_state accessibility tree observation (must be an editable text field)' },
+        text: { type: 'string', description: 'The literal text to type (max 4000 characters)' },
+      },
+      required: ['elementIndex', 'text'],
     },
     execution_mode: 'interactive' as const,
   },
